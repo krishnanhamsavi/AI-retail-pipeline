@@ -1,0 +1,10 @@
+.env
+*.db
+.chromadb/
+errors/
+data/
+__pycache__/
+*.pyc
+.DS_Store
+venv/
+patches/
