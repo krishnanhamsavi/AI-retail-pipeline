@@ -1,56 +1,164 @@
 # PipelineGuard — Autonomous Self-Healing Data Pipeline
 
-A data engineering pipeline that uses Claude AI to automatically detect, diagnose, and fix schema failures, then opens a GitHub PR with the solution.
+> A production-grade data engineering agent that detects schema drift, generates an AI-powered fix, tests it in a sandboxed environment, and opens a GitHub Pull Request — all without human intervention.
 
-## 1. What it does
-PipelineGuard acts as a robust ingestion layer that constantly monitors incoming data structures against expectations. When schema drift or structural failures occur, it halts standard execution to prevent data corruption. An AI agent is then instantiated to review the context, craft a programmatic Python patch, and rigorously evaluate it in an isolated staging space. Finally, successfully healed data gets ingested, and the solution is documented and proposed to the engineering team via an automated GitHub pull request.
+---
 
-## 2. Architecture Overview
-The system consists of six main pillars: Main Pipeline (`pipeline.py`), Schema Validator (`schema_validator.py`), Error Capturer (`error_capture.py`), AI Agent (`agent.py`), Local Vector Store (`vector_store.py`), and the GitHub PR Creator (`github_pr.py`). Staging logic enforces sandbox execution via `staging.py`, all observable from `app.py`.
+## What It Does
 
-## 3. Self-healing Workflow
-1. **Ingestion Attempt:** `pipeline.py` attempts to validate incoming JSON files using `schema_validator.py`.
-2. **Context Capture:** If drift (renamed, mismatched types, missing constraints) is found, `error_capture.py` persists an intricate contextual trace.
-3. **Memory Retrieval:** The Agent searches `vector_store.py` (ChromaDB) for identical past errors.
-4. **Patch Generation:** Anthropic Claude (via `agent.py`) formulates a Python patch leveraging few-shot memory.
-5. **Sandboxed Staging:** `staging.py` runs the patch dynamically enforcing safety limits and 10-second thread timeouts. 
-6. **PR & Persistence:** On staging success, `github_pr.py` commits to a fresh branch while memory is updated for the future.
+Real-world data pipelines break when upstream schemas change without warning — a renamed column, a type mismatch, a missing field. Most systems simply crash and wait for an engineer to fix it manually.
 
-## 4. Setup Instructions
-1. Clone the repository and navigate to the project directory.
-2. Set up a virtual environment: `python -m venv venv && source venv/bin/activate` (or `venv\Scripts\activate` on Windows).
-3. Install packages: `pip install -r requirements.txt`.
-4. Duplicate `.env.example` to `.env` and fill in `ANTHROPIC_API_KEY`, `GITHUB_TOKEN`, and `GITHUB_REPO`.
-5. ChromaDB operates locally inside `.chromadb/`. No cloud setup is needed!
+PipelineGuard doesn't wait. When bad data arrives:
 
-## 5. Running the Demo vs Real Data
-To execute the isolated demo loop simulating failures: `python simulator.py`.
-To run the actual interactive dashboard and manage real runs: `streamlit run app.py`. 
+1. The pipeline **halts** before any corrupt data is written to the database
+2. The error context is **captured** — exact issues, affected columns, sample records
+3. **ChromaDB** is queried for similar past fixes (few-shot memory)
+4. **Claude (Anthropic)** generates a Python patch function using that context
+5. The patch runs in an **AST-sandboxed environment** with a 10-second timeout
+6. If it passes re-validation, cleaned data is **ingested** and the fix is stored in memory
+7. A **GitHub Pull Request** is opened with the generated code for engineer review
 
-## 6. The Vector Store — Learning From Past Fixes
-PipelineGuard maintains an embedded local persistence layer mapping historical column errors to successful fixes via ChromaDB. Once an issue is solved by Claude, its error profile embeds as a vector, ensuring future, similar drifts are remediated directly from validated structural memory patterns, increasing success probability and reducing token utilization natively.
+---
 
-## 7. Safety Considerations
-Using `exec()` inherently implies execution risk. To enforce data and system safety, `staging.py` conducts AST-level parses stripping all imports. Exec operates in a constrained namespace restricted solely to native built-ins avoiding local I/O side effects. Generated code requires PR oversight.
+## Architecture
 
-## 8. Tech Stack
-| Component | Tech |
-| :--- | :--- |
-| **Agent Core** | Anthropic Claude Sonnet 4.6 |
-| **Vector Store** | ChromaDB, Sentence-Transformers |
-| **Database** | SQLite3 (Production & Staging) |
-| **Version Control** | PyGithub |
-| **UI / Monitor** | Streamlit, Plotly, Pandas |
+```
+Incoming JSON
+      │
+      ▼
+┌─────────────────┐    critical     ┌──────────────────┐
+│ schema_validator│ ──────────────► │  error_capture   │
+│   (difflib +    │                 │  (JSON snapshot) │
+│  type checks)   │                 └────────┬─────────┘
+└─────────────────┘                          │
+                                             ▼
+                                    ┌──────────────────┐
+                                    │   vector_store   │◄── ChromaDB
+                                    │  (find similar   │    (sentence-
+                                    │    past fixes)   │  transformers)
+                                    └────────┬─────────┘
+                                             │
+                                             ▼
+                                    ┌──────────────────┐
+                                    │    agent.py      │◄── Claude API
+                                    │ (generate patch, │    (Sonnet 4.6)
+                                    │  retry × 3)      │
+                                    └────────┬─────────┘
+                                             │
+                                             ▼
+                                    ┌──────────────────┐
+                                    │    staging.py    │
+                                    │  (AST sandbox +  │
+                                    │  thread timeout) │
+                                    └────────┬─────────┘
+                                       pass  │  fail → retry
+                                             ▼
+                               ┌─────────────────────────┐
+                               │  SQLite (production DB)  │
+                               │  ChromaDB (fix memory)   │
+                               │  GitHub Pull Request     │
+                               └─────────────────────────┘
+```
 
-## 9. What makes this different
-1. **Real Agent Loop:** Utilizes dynamic recursive prompt loops relying exclusively on localized sandbox results. 
-2. **Vector Memory:** Does not just solve a problem once; remembers and provides the solution context indefinitely.
-3. **Staging Safety:** Code generation never deploys into production unconditionally without an automated staging constraint validation. 
-4. **DevOps Integration:** Embraces standard Git workflows by surfacing automated commits as reviewable Pull Requests seamlessly.
+---
 
-## 10. Example failures this system heals automatically
-1. **Renamed Columns:** Detects sequence mapping similarities (e.g., `date_of_order` instead of `order_date`) mapping them back.
-2. **Missing Columns:** Accommodates absent schema dependencies by adding valid NULL/Default placements cleanly.
-3. **Type Mutations:** Converts aggressive string type inferences ("3 units") back to rigid expected types (`int(3)`).
-4. **Invalid Enumerations:** Corrects unregistered domain statuses dynamically. 
-5. **Null Restraints:** Detects critical blank spaces filtering or adapting before DB ingestion.
+## Key Features
+
+| Feature | Detail |
+|---|---|
+| **Schema Drift Detection** | Catches renamed columns (fuzzy match), type mismatches, null violations, invalid enums, and missing/extra fields |
+| **Vector Memory (RAG)** | Embeds every successful fix into ChromaDB using `all-MiniLM-L6-v2` — similar future errors skip the LLM and reuse the stored patch |
+| **AI Patch Generation** | Sends full error context + few-shot examples to Claude; retries up to 3× with staging feedback |
+| **AST Sandboxing** | Strips all `import` statements from generated code; executes in a restricted namespace with only safe builtins |
+| **Thread Timeout** | Patch execution is wrapped in a 10-second threading timeout — infinite loops cannot hang the server |
+| **GitHub PR Automation** | Every successful fix is committed to a new branch and surfaced as a Pull Request for engineer review |
+| **Streamlit Dashboard** | Live monitor with KPI cards, run timeline, outcome breakdown, fix library browser, and agent error log |
+
+---
+
+## Tech Stack
+
+| Layer | Technology |
+|---|---|
+| AI Agent | Anthropic Claude Sonnet 4.6 |
+| Vector Store | ChromaDB + Sentence-Transformers (`all-MiniLM-L6-v2`) |
+| Pipeline & Validation | Python, difflib, ast |
+| Database | SQLite (production + staging) |
+| DevOps Integration | PyGithub |
+| Dashboard | Streamlit, Plotly, Pandas |
+
+---
+
+## Quick Start
+
+```bash
+# 1. Clone and enter the project
+git clone https://github.com/krishnanhamsavi/AI-retail-pipeline.git
+cd AI-retail-pipeline
+
+# 2. Create virtual environment
+python -m venv venv
+venv\Scripts\activate        # Windows
+# source venv/bin/activate   # Mac/Linux
+
+# 3. Install dependencies
+pip install -r requirements.txt
+
+# 4. Configure environment
+cp .env.example .env
+# Fill in ANTHROPIC_API_KEY, GITHUB_TOKEN, GITHUB_REPO in .env
+
+# 5. Run the demo (v1 clean → v2 drift → v3 corruption)
+python simulator.py
+
+# 6. Launch the dashboard
+streamlit run app.py
+```
+
+---
+
+## Demo Scenarios
+
+The simulator runs three data versions back-to-back to showcase the full healing loop:
+
+| File | Injected Failures | Expected Outcome |
+|---|---|---|
+| `orders_v1.json` | None — clean data | Passes validation, ingested directly |
+| `orders_v2.json` | Renamed column (`date_of_order`), type mismatch (`"5 units"`), missing `region` | AI detects drift, generates fix, heals and ingests |
+| `orders_v3.json` | Null prices, negative quantities, invalid status values (`lost_in_transit`) | AI detects corruption, generates fix, heals and ingests |
+
+---
+
+## Project Structure
+
+```
+├── pipeline.py          # Main driver — validates, triggers healing, ingests
+├── schema_validator.py  # Detects renamed columns, type errors, nulls, enums
+├── error_capture.py     # Saves structured error snapshots to errors/
+├── agent.py             # Orchestrates Claude API calls with retry loop
+├── vector_store.py      # ChromaDB read/write for fix memory
+├── staging.py           # AST sandbox + thread-timeout patch execution
+├── github_pr.py         # Creates branches and opens Pull Requests
+├── database.py          # SQLite schema initialization
+├── simulator.py         # End-to-end demo (v1 → v2 → v3)
+├── data_generator.py    # Generates clean, drifted, and corrupted test data
+├── app.py               # Streamlit monitoring dashboard
+└── requirements.txt
+```
+
+---
+
+## Safety Design
+
+Running AI-generated code with `exec()` is inherently risky. PipelineGuard enforces three layers of protection:
+
+1. **AST Parse** — The patch is parsed before execution. Any `import` or `importFrom` node causes an immediate rejection.
+2. **Restricted Namespace** — `exec()` runs with only a whitelist of safe builtins (`int`, `str`, `list`, `range`, `len`, etc.). File I/O, `os`, `subprocess`, and network access are unavailable.
+3. **Thread Timeout** — Execution runs in a daemon thread with a 10-second join. If the thread is still alive after the deadline, the patch is rejected and the agent retries.
+
+---
+
+## Author
+
+**Hamsavi Krishnan** — MS Business Analytics, UC San Diego 2025  
+[GitHub](https://github.com/krishnanhamsavi) · [LinkedIn](https://linkedin.com/in/hamsavikrishnan)
